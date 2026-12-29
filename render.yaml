@@ -10,6 +10,8 @@ services:
         sync: false # Supabase transaction pooler string, entered in the dashboard
       - key: AS_OF_DATE
         value: "2026-12-20"
+      - key: ACCEPT_V2
+        value: "true" # false rolls back to v1-only golden records
       # API_KEY__<TENANT>__<ROLE>. Render generates the values; none live in the repo.
       - key: API_KEY__MAGNOLIA_BAY__ADMIN
         generateValue: true

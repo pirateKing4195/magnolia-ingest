@@ -52,8 +52,11 @@ Agents and admins get routing fields: gaps, risk, care manager, Spanish flag, co
 ### Merge rules
 
 1. **Same person:** surname, sex, birth year and phone must match, and first names must be equal or a listed nickname pair. A partial match goes to review. Merges can be undone, because source versions are never changed.
-2. **Conflicts:** the newest `last_contact_at` wins, compared in UTC. The export's snapshot date breaks ties.
+2. **Conflicts:** the newest record wins field by field, compared in UTC. A v2 record is dated by `source_updated_at`, a v1 record by its snapshot date. `last_contact_at` breaks ties. Two fields use their own time: the latest contact always wins, and v2 consent is dated by `consent.updated_at`.
 3. **Revoked or deceased always wins**, from any source and any age. It still counts if the row was rejected for another reason, or if the records are later split apart.
+
+4. **A newer grant doesn't lift a revocation.** It is flagged for approval.
+5. **An unrecognised consent value** holds the person from outreach and goes to review.
 
 ### Priority order
 
@@ -73,6 +76,15 @@ Each result lists its reasons.
 - **One container:** the API and worker share it to keep costs down. The queue already allows several workers.
 
 **Tenant isolation** has two layers: every query filters by the key's tenant, and row-level security enforces it again through a role that can't bypass it. The exports carry no tenant ID, so rows are stamped from the uploading key.
+
+## Export v2 cutover
+
+- **Translation.** `validation.from_v2` renames and flattens v2 rows into the v1 shape. Everything after it, including the API, is unchanged. `left_voicemail` becomes `voicemail`, and phones stay 10 digits.
+- **Envelope.** Rows are accepted under `records` or `data`. The field map says the envelope didn't change, but the file uses `records` and has no snapshot date.
+- **Records already merged.** On start-up, if the merge rules changed, the worker rebuilds every golden record once from the stored versions. New v2 files update records as they arrive.
+- **ID mismatches.** All six IDs that appear in both versions have a different name and birth year. Assumption: the ID still means the same member, so the time rule applies. Each one is flagged `identity_mismatch` and sent to review, and one person's phone is never shown with another's name.
+- **Reconciliation.** `v2_cutover` in `/v1/admin/status` counts IDs seen in v1 only, in both, and in v2 only.
+- **Rollback.** Set `ACCEPT_V2=false` and restart. v2 files are refused and golden records are rebuilt from v1 alone, but opt-outs and deaths learned from v2 still block. Setting it back to `true` restores v2.
 
 ## Data issues found
 
@@ -94,9 +106,9 @@ The exports themselves are not in this repo. Test data is invented.
 ## Assumptions
 
 - **Match rule.** The plan was exact name and birth date, plus phone or ZIP. The files only have birth year, so I require sex and phone as well, and allow a short nickname list.
-- `last_contact_at` is the only event time available, so it orders the whole record, including care manager.
+- A v1 record has no change time, so it is dated by its snapshot (14 December), as agreed with Aisha.
 - Risk tier 4 is the highest risk.
-- "Unknown" consent is contactable but flagged. **Wei to confirm** this and the revoked and deceased rules. A re-grant needs Wei's approval, so nothing here lifts a block.
+- "Unknown" consent is contactable but flagged. **Wei to confirm** this and the revoked and deceased rules. The v2 rule lets a newer grant lift a revocation; this service is deliberately stricter until Wei decides.
 - Data stewards clear review items within two business days.
 - The 20% halt and 7-day contact gap are starting points to tune.
 
@@ -105,7 +117,7 @@ The exports themselves are not in this repo. Test data is invented.
 - Screens and endpoints to resolve reviews, release blocks or approve a re-grant.
 - Per-person logins. Keys are per role, so a care manager can see other panels in their tenant.
 - EHR and claims-feed adapters. `source` is already part of every key.
-- Scheduled pulls. `app/pull.py` fetches pages at 3 requests a second and honours 429s, but it is tested only against a mock.
+- Scheduled pulls. `app/pull.py` fetches pages at 3 requests a second and honours 429s, but it is tested only against a mock, and the v2 address isn't known yet.
 - The emailed daily summary. The status page shows the same facts.
 - Deleting old raw files on a schedule.
 
@@ -113,7 +125,7 @@ The exports themselves are not in this repo. Test data is invented.
 
 - `GET /v1/members/{id}` puts a member ID in the URL. The app logs only the route template, but a proxy may log more. Use the POST lookup for real data.
 - The free plan sleeps when idle, and the worker sleeps with it. Queued jobs resume on the next request.
-- An unrecognised consent value, such as "withdrawn", rejects the row and does not block the person.
+- A hold can't be released through the API yet.
 
 ## Scaling to 5 million records per tenant
 
