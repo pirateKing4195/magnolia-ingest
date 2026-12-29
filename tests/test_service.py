@@ -11,8 +11,11 @@ import pytest
 from app import config, db, ingest, merge, worker
 from tests.conftest import TEST_DB, auth, member, page
 
+V2_NAMES = {"member_ref": "member_id", "given_name": "first_name", "family_name": "last_name",
+            "lang": "preferred_language", "phone_e164": "phone", "assigned_cm": "care_manager",
+            "risk_level": "risk_tier", "gaps": "open_gaps", "deceased_on": "deceased_date"}
 TABLES = ("source_records", "golden_members", "member_links", "merge_audit", "review_items", "claims",
-          "rejected_records", "holds")
+          "rejected_records", "holds", "rule_state")
 
 
 def get(client, path, key="main-care", **params):
@@ -69,6 +72,13 @@ def test_any_file_order_gives_the_same_golden_records(client, send, seed):
             risk_tier=rng.choice([1, 2, 3, 4, 4, 4, 99]),  # 99 makes the row a reject
             last_contact_at=rng.choice([None, contact]),
         ))
+    for r in rows[::3]:  # a third arrive as v2, in the same files' order
+        r["source_updated_at"] = f"2026-12-{rng.randint(8, 18):02}T12:00:00Z"
+        for new, old in V2_NAMES.items():
+            r[new] = r.pop(old)
+        r["last_contact"] = {"at": r.pop("last_contact_at"), "outcome": r.pop("last_contact_outcome")}
+        r["consent"] = {"outreach": r.pop("outreach_consent").upper(),
+                        "updated_at": rng.choice([None, r["source_updated_at"]])}
     pages = [page(*rows[i:i + 10], snapshot=f"2026-12-{10 + i // 10}") for i in range(0, 60, 10)]
     results = []
     for _ in range(4):
@@ -83,10 +93,10 @@ def test_any_file_order_gives_the_same_golden_records(client, send, seed):
     assert all(r == results[0] for r in results)
     # Pages were applied one by one. Rebuilding everything at once must agree.
     with db.system_tx() as conn:
-        versions = [merge.Version(r["id"], r["source"], r["source_member_id"], r["content_hash"], r["event_time"],
+        versions = [merge.Version(r["id"], r["source"], r["source_member_id"], r["content_hash"],
                                   r["snapshot_date"], r["attributes"])
                     for r in conn.execute("SELECT * FROM mdm.source_records")]
-        holds = [(r["source"], r["source_member_id"]) for r in conn.execute("SELECT * FROM mdm.holds")]
+        holds = {(r["source"], r["source_member_id"]): r["reason"] for r in conn.execute("SELECT * FROM mdm.holds")}
     full, _ = merge.resolve(versions, holds=holds)
     assert {(g.golden_id, g.contactable, *g.flags) for g in full} == {
         (g["golden_id"], g["contactable"], *g["flags"]) for g in results[-1][0]}

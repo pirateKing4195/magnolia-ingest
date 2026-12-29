@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date
 from itertools import permutations
 
 from app.merge import Version, compare, content_hash, resolve
@@ -14,10 +14,8 @@ BASE = {
 
 def version(id, member="T-1", snapshot="2026-12-14", source="northstar", **changes):
     attributes = BASE | changes
-    at = attributes["last_contact_at"]
     return Version(
-        id, source, member, content_hash(attributes),
-        datetime.fromisoformat(at) if at else None, date.fromisoformat(snapshot), attributes,
+        id, source, member, content_hash(attributes), date.fromisoformat(snapshot), attributes,
     )
 
 
@@ -27,7 +25,7 @@ def only(versions):
     return golden[0]
 
 
-def test_newest_event_wins_in_utc_whatever_the_order():
+def test_latest_contact_breaks_a_tie_in_utc_whatever_the_order():
     # 18:00-06:00 is midnight UTC, later than 23:00Z, though it looks earlier as text.
     versions = [
         version(1, last_contact_at=parse_time("2026-10-01T18:00:00-06:00").isoformat(), care_manager="Newer N."),
@@ -39,7 +37,7 @@ def test_newest_event_wins_in_utc_whatever_the_order():
     assert len({g.state_hash for g in results}) == 1
 
 
-def test_later_export_breaks_a_tie():
+def test_later_export_wins():
     golden = only([version(2, snapshot="2026-12-20", care_manager="New"), version(1, care_manager="Old")])
     assert golden.fields["care_manager"] == "New"
     assert golden.conflicts == []

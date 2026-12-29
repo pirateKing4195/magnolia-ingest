@@ -311,7 +311,7 @@ tbody tr:last-child td { border-bottom: 0; }
   }
 
   function detect(doc) {
-    var rows = Array.isArray(doc) ? doc : doc && doc.data;
+    var rows = Array.isArray(doc) ? doc : doc && (doc.data || doc.records);
     if (!Array.isArray(rows)) return null;
     var first = rows.find(function (r) { return r && typeof r === 'object'; });
     if (!first) return null;

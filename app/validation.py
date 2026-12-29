@@ -1,6 +1,7 @@
 """Turns raw export rows into clean attributes, or a list of reasons to reject.
 
-Reasons name the field and the problem, never the value.
+Reasons name the field and the problem, never the value. Northstar v2 rows are
+translated to the v1 shape first, so everything after this file has one schema.
 """
 
 import re
@@ -9,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 
 CONSENT = {"granted", "revoked", "unknown"}
 OUTCOMES = {"reached", "voicemail", "no_answer", "wrong_number"}
+V2_OUTCOMES = {"left_voicemail": "voicemail"}  # v2 names mapped to what API consumers already know
 MEASURES = {"GSD", "COL-E", "BCS-E"}
 MEMBER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}")
 
@@ -25,6 +27,35 @@ def parse_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError("no offset")
     return parsed.astimezone(UTC)
+
+
+def is_v2(row) -> bool:
+    return isinstance(row, dict) and "member_ref" in row
+
+
+def from_v2(row: dict) -> dict:
+    """Renames and flattens a v2 row. Values are checked later, like any other row."""
+    contact = row.get("last_contact") if isinstance(row.get("last_contact"), dict) else {}
+    consent = row.get("consent") if isinstance(row.get("consent"), dict) else {}
+    outcome = contact.get("outcome")
+    return {
+        "member_id": row.get("member_ref"),
+        "first_name": row.get("given_name"),
+        "last_name": row.get("family_name"),
+        "sex": row.get("sex"),
+        "birth_year": row.get("birth_year"),
+        "preferred_language": row.get("lang"),
+        "phone": row.get("phone_e164"),
+        "care_manager": row.get("assigned_cm"),
+        "risk_tier": row.get("risk_level"),
+        "open_gaps": row.get("gaps"),
+        "last_contact_at": contact.get("at"),
+        "last_contact_outcome": V2_OUTCOMES.get(outcome, outcome) if isinstance(outcome, str) else outcome,
+        "outreach_consent": consent.get("outreach"),
+        "deceased_date": row.get("deceased_on"),
+        "source_updated_at": row.get("source_updated_at"),
+        "consent_updated_at": consent.get("updated_at"),
+    }
 
 
 def _text(row: dict, field: str, problems: list[str], *, required=True) -> str | None:
@@ -71,6 +102,21 @@ def _date(row, field, problems, *, required, latest: date) -> date | None:
     return parsed
 
 
+def _time(row, field, problems, latest: datetime, *, required=False) -> str | None:
+    value = _text(row, field, problems, required=required)
+    if value is None:
+        return None
+    try:
+        moment = parse_time(value)
+    except (ValueError, OverflowError):
+        problems.append(f"{field}: needs a valid time with an offset")
+        return None
+    # A far-future time would win every later conflict for this member.
+    if moment > latest:
+        problems.append(f"{field}: in the future")
+    return moment.isoformat()
+
+
 def _member_id(row, problems) -> str | None:
     value = _text(row, "member_id", problems)
     if value is not None and not MEMBER_ID.fullmatch(value):
@@ -82,6 +128,8 @@ def member(row, now: datetime) -> tuple[dict | None, list[str]]:
     """Returns (attributes, problems). Attributes are JSON-ready; times are UTC."""
     if not isinstance(row, dict):
         return None, ["row: not an object"]
+    v2 = is_v2(row)
+    row = from_v2(row) if v2 else row
     problems: list[str] = []
     tomorrow = now + timedelta(days=1)
 
@@ -100,17 +148,6 @@ def member(row, now: datetime) -> tuple[dict | None, list[str]]:
     if set(gaps) - MEASURES:
         problems.append("open_gaps: unrecognised measure")
 
-    contact = _text(row, "last_contact_at", problems, required=False)
-    if contact is not None:
-        try:
-            moment = parse_time(contact)
-            # A far-future time would win every later conflict for this member.
-            if moment > tomorrow:
-                problems.append("last_contact_at: in the future")
-            contact = moment.isoformat()
-        except (ValueError, OverflowError):
-            problems.append("last_contact_at: needs a valid time with an offset")
-
     deceased = _date(row, "deceased_date", problems, required=False, latest=tomorrow.date())
     attributes = {
         "member_id": _member_id(row, problems),
@@ -123,11 +160,14 @@ def member(row, now: datetime) -> tuple[dict | None, list[str]]:
         "care_manager": _text(row, "care_manager", problems, required=False),
         "risk_tier": _integer(row, "risk_tier", 1, 4, problems),
         "open_gaps": gaps,
-        "last_contact_at": contact,
+        "last_contact_at": _time(row, "last_contact_at", problems, tomorrow),
         "last_contact_outcome": _choice(row, "last_contact_outcome", OUTCOMES, problems, required=False),
         "outreach_consent": _choice(row, "outreach_consent", CONSENT, problems),
         "deceased_date": deceased.isoformat() if deceased else None,
     }
+    if v2:  # v1 rows keep their old shape, so records stored before the cutover still match
+        attributes["source_updated_at"] = _time(row, "source_updated_at", problems, tomorrow, required=True)
+        attributes["consent_updated_at"] = _time(row, "consent_updated_at", problems, tomorrow)
     if attributes["sex"]:
         attributes["sex"] = attributes["sex"].upper()
     if attributes["last_name"] and not key(attributes["last_name"]):
@@ -137,15 +177,19 @@ def member(row, now: datetime) -> tuple[dict | None, list[str]]:
     return (None if problems else attributes), problems
 
 
-def opt_out(row) -> str | None:
-    """The member ID, if an otherwise unusable row still says revoked or deceased."""
+def hold_reason(row) -> tuple[str, str] | None:
+    """(member ID, reason) if a rejected row still means the person must not be contacted."""
     if not isinstance(row, dict):
         return None
+    row = from_v2(row) if is_v2(row) else row
     member_id, consent = row.get("member_id"), row.get("outreach_consent")
-    revoked = isinstance(consent, str) and consent.strip().lower() == "revoked"
-    deceased = row.get("deceased_date") not in (None, "", False)
-    if isinstance(member_id, str) and MEMBER_ID.fullmatch(member_id.strip()) and (revoked or deceased):
-        return member_id.strip()
+    if not isinstance(member_id, str) or not MEMBER_ID.fullmatch(member_id.strip()):
+        return None
+    consent = consent.strip().lower() if isinstance(consent, str) else ""
+    if consent == "revoked" or row.get("deceased_date") not in (None, "", False):
+        return member_id.strip(), "opt_out_in_rejected_row"
+    if consent and consent not in CONSENT:
+        return member_id.strip(), "unrecognised_consent"
     return None
 
 

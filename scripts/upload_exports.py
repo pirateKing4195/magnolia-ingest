@@ -21,7 +21,8 @@ FINISHED = {"succeeded", "halted", "dead"}
 
 
 def kind_of(raw: bytes) -> str:
-    rows = json.loads(raw)["data"]
+    payload = json.loads(raw)
+    rows = payload["data"] if "data" in payload else payload["records"]
     is_claims = any(isinstance(row, dict) and "code" in row and "service_date" in row for row in rows)
     return "claims" if is_claims else "members"
 

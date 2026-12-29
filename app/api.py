@@ -252,6 +252,13 @@ TOTALS = """SELECT
   (SELECT count(*) FROM mdm.review_items WHERE tenant_id = %(t)s) AS review_items"""
 
 
+# How far the v2 cutover has got: IDs seen only in v1 files, in both, or only in v2 files.
+CUTOVER = """SELECT count(*) FILTER (WHERE v1 AND NOT v2) AS v1_only, count(*) FILTER (WHERE v1 AND v2) AS both,
+    count(*) FILTER (WHERE v2 AND NOT v1) AS v2_only
+  FROM (SELECT bool_or(attributes ? 'source_updated_at') AS v2, bool_or(NOT attributes ? 'source_updated_at') AS v1
+        FROM mdm.source_records WHERE tenant_id = %(t)s GROUP BY source, source_member_id) AS m"""
+
+
 @router.get("/v1/admin/status", tags=["admin"])
 def admin_status(caller: Admin):
     params = {"t": caller.tenant}
@@ -260,6 +267,12 @@ def admin_status(caller: Admin):
             "tenant": caller.tenant,
             "as_of": config.as_of(),
             "totals": conn.execute(TOTALS, params).fetchone(),
+            "v2_cutover": conn.execute(CUTOVER, params).fetchone() | {
+                "accepting_v2": config.accept_v2(),
+                "last_reprocess": conn.execute(
+                    "SELECT rules, golden_changed, rebuilt_at FROM mdm.rule_state WHERE tenant_id = %(t)s", params
+                ).fetchone(),
+            },
             "jobs": conn.execute(
                 f"SELECT {JOB} FROM mdm.ingest_jobs WHERE tenant_id = %(t)s ORDER BY created_at DESC LIMIT 50", params
             ).fetchall(),

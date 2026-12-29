@@ -2,7 +2,10 @@
 
 1. Records are linked only when surname, sex, birth year and phone all match and
    the first names are the same or a known nickname pair.
-2. For each field the newest event time wins, compared in UTC.
+2. For each field the newest record wins, compared in UTC. A v2 record is dated by
+   `source_updated_at`, a v1 record by its export's snapshot date. Records with the
+   same date fall back to `last_contact_at`. Two fields carry their own time: the
+   latest contact known always wins, and v2 consent is dated by `consent.updated_at`.
 3. Exception: any "revoked" consent or date of death, from any version, always wins.
 4. A block outlives a split: anyone whose records ever matched a blocked person's
    stays blocked until someone reviews it.
@@ -13,11 +16,12 @@ import json
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from itertools import combinations
 
 from .validation import key
 
+RULES = "2026-12-v2"  # change this when the rules change: stored records are then rebuilt
 NAMESPACE = uuid.UUID("7d1f8a52-3c0e-4b7e-9a53-0d6d2f3f6c11")
 EARLIEST = datetime.min.replace(tzinfo=UTC)
 FIELDS = (
@@ -61,7 +65,6 @@ class Version:
     source: str
     member_id: str
     content_hash: str
-    event_time: datetime | None
     snapshot_date: date
     attributes: dict
 
@@ -70,9 +73,33 @@ class Version:
         return (self.source, self.member_id)
 
     @property
+    def is_v2(self) -> bool:
+        return "source_updated_at" in self.attributes
+
+    @property
+    def changed_at(self) -> datetime:
+        """When the source record was last known to be true."""
+        if self.is_v2:
+            return datetime.fromisoformat(self.attributes["source_updated_at"])
+        return datetime.combine(self.snapshot_date, time.min, UTC)
+
+    @property
+    def contact_at(self) -> datetime:
+        value = self.attributes["last_contact_at"]
+        return datetime.fromisoformat(value) if value else EARLIEST
+
+    @property
+    def consent_at(self) -> datetime:
+        value = self.attributes.get("consent_updated_at")
+        return datetime.fromisoformat(value) if value else self.changed_at
+
+    @property
     def recency(self) -> tuple:
-        # The export date only breaks ties, e.g. two never-contacted versions.
-        return (self.event_time or EARLIEST, self.snapshot_date)
+        return (self.changed_at, self.contact_at)
+
+    @property
+    def blocks_contact(self) -> bool:
+        return self.attributes["outreach_consent"] == "revoked" or self.attributes["deceased_date"] is not None
 
 
 @dataclass
@@ -158,6 +185,15 @@ def cluster(current: dict[tuple, dict]) -> tuple[list[list[tuple]], list[tuple]]
     return final, sorted(set(review))
 
 
+def _different_person(a: Version, b: Version) -> bool:
+    """First name, surname and birth year all differ. Under one ID: a reused ID, or a big correction."""
+    return (
+        key(a.attributes["last_name"]) != key(b.attributes["last_name"])
+        and a.attributes["birth_year"] != b.attributes["birth_year"]
+        and not same_first_name(a.attributes["first_name"], b.attributes["first_name"])
+    )
+
+
 def _tie_break(name: str, versions: list[Version]) -> Version:
     """Equally recent versions disagree: pick by a fixed rule, never by arrival."""
     if name == "outreach_consent":  # an answer beats "not yet asked"
@@ -168,11 +204,12 @@ def _tie_break(name: str, versions: list[Version]) -> Version:
     return min(versions, key=lambda v: (v.source, v.member_id, v.content_hash))
 
 
-def build(members: list[tuple], versions: list[Version], held: bool = False) -> Golden:
+def build(members: list[tuple], versions: list[Version], held: Iterable[str] = ()) -> Golden:
     """Folds every version of one person's records into a golden record.
 
-    `held` means one of these IDs opted out or died according to a rejected row.
+    `held` lists reasons from outside these versions to block contact.
     """
+    latest = newest(versions)
     fields, sources, conflicts = {}, {}, []
     for name in FIELDS:
         known = [v for v in versions if v.attributes[name] is not None]
@@ -183,10 +220,24 @@ def build(members: list[tuple], versions: list[Version], held: bool = False) -> 
             continue
         if name == "outreach_consent" and any(v.attributes[name] == "revoked" for v in known):
             chosen = _tie_break("", [v for v in known if v.attributes[name] == "revoked"])
+        elif name == "outreach_consent":
+            top = max((v.consent_at, v.recency) for v in known)
+            tied = [v for v in known if (v.consent_at, v.recency) == top]
+            chosen = _tie_break(name, tied)
+            if any(v.attributes[name] != chosen.attributes[name] for v in tied):
+                conflicts.append(name)
         elif name == "deceased_date":
             earliest = min(v.attributes[name] for v in known)
             chosen = _tie_break("", [v for v in known if v.attributes[name] == earliest])
         else:
+            if name == "last_contact_at":
+                last = max(v.contact_at for v in known)
+                known = [v for v in known if v.contact_at == last]
+            if name == "phone":  # never pair one person's name with another's number
+                known = [v for v in known if not _different_person(v, latest)]
+                if not known:
+                    fields[name] = None
+                    continue
             top = max(v.recency for v in known)
             tied = [v for v in known if v.recency == top]
             chosen = _tie_break(name, tied)
@@ -200,8 +251,13 @@ def build(members: list[tuple], versions: list[Version], held: bool = False) -> 
 
     contactable = not held and fields["outreach_consent"] != "revoked" and fields["deceased_date"] is None
     flags = [f"conflict:{name}" for name in conflicts]
-    if held:
-        flags.append("held:opt_out_in_rejected_row")
+    flags += [f"held:{reason}" for reason in sorted(set(held))]
+    if any(a.member == b.member and _different_person(a, b) for a, b in combinations(versions, 2)):
+        flags.append("identity_mismatch")
+    if fields["outreach_consent"] == "revoked":
+        revoked_at = max(v.consent_at for v in versions if v.attributes["outreach_consent"] == "revoked")
+        if any(v.attributes["outreach_consent"] == "granted" and v.consent_at > revoked_at for v in versions):
+            flags.append("newer_grant_needs_approval")  # still blocked until someone approves it
     if fields["outreach_consent"] == "unknown":
         flags.append("consent_unknown")
     if fields["last_contact_outcome"] == "wrong_number":
@@ -225,14 +281,14 @@ def build(members: list[tuple], versions: list[Version], held: bool = False) -> 
 
 
 def resolve(
-    versions: list[Version], blocks: set[str] | None = None, holds: Iterable[tuple] = ()
+    versions: list[Version], blocks: set[str] | None = None, holds: dict[tuple, str] | None = None
 ) -> tuple[list[Golden], list[tuple]]:
     """Golden records and unclear pairs for whole blocks (all of them by default).
 
     `versions` may include members outside `blocks`: they aren't rebuilt, but
     their opt-outs still count under rule 4.
     """
-    holds = set(holds)
+    holds = holds or {}
     by_member: dict[tuple, list[Version]] = {}
     for v in versions:
         by_member.setdefault(v.member, []).append(v)
@@ -240,13 +296,11 @@ def resolve(
     if blocks is not None:
         current = {m: a for m, a in current.items() if block_key(a) in blocks}
     groups, review = cluster(current)
-    golden = [build(g, [v for m in g for v in by_member[m]], not holds.isdisjoint(g)) for g in groups]
+    golden = [build(g, [v for m in g for v in by_member[m]], [holds[m] for m in g if m in holds]) for g in groups]
 
     blocked: dict[str, list[Version]] = {}
     for m, vs in by_member.items():
-        if m in holds or any(
-            v.attributes["outreach_consent"] == "revoked" or v.attributes["deceased_date"] for v in vs
-        ):
+        if m in holds or any(v.blocks_contact for v in vs):
             for v in vs:
                 blocked.setdefault(block_key(v.attributes), []).append(v)
     for g in golden:

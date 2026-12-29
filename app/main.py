@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import api, db, logs, worker
+from . import api, db, ingest, logs, worker
 
 
 def _background(stop: threading.Event) -> None:
@@ -16,9 +16,10 @@ def _background(stop: threading.Event) -> None:
         try:
             db.migrate()
             logs.event("migrations_done")
+            ingest.reprocess_if_rules_changed()
             break
         except Exception as exc:
-            logs.failure("migrations_failed", exc)
+            logs.failure("startup_failed", exc)
             stop.wait(5)
     worker.run_forever(stop)
 

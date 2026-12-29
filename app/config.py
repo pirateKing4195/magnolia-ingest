@@ -9,6 +9,15 @@ HALT_REJECT_RATIO = 0.20
 CONTACT_COOLDOWN_DAYS = 7
 
 
+def accept_v2() -> bool:
+    """Rollback switch for Northstar export v2.
+
+    ACCEPT_V2=false refuses v2 files and rebuilds golden records from v1 alone.
+    Opt-outs and deaths learned from v2 still block.
+    """
+    return os.environ.get("ACCEPT_V2", "true").strip().lower() != "false"
+
+
 def database_url() -> str:
     return os.environ.get("DATABASE_URL", "").strip()
 
