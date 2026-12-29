@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config, db, ingest, priority, worker
@@ -134,8 +134,8 @@ def _lookup(caller: Caller, member_id: str, source: str) -> dict:
 
 
 class LookupRequest(BaseModel):
-    member_id: str
-    source: str = "northstar"
+    member_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    source: str = Field("northstar", pattern=r"^[a-z][a-z0-9_]{1,30}$")
 
 
 @router.post("/v1/members/lookup", tags=["members"])

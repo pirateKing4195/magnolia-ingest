@@ -33,7 +33,8 @@ def rank(rows: list[dict], as_of: date) -> list[dict]:
         solid = len(row["open_gaps"]) - len(checks)
         last = row["last_contact_at"]
         recent = last is not None and last >= cooldown_from
-        reasons = [f"{solid} open gap{'' if solid == 1 else 's'}", f"risk tier {row['risk_tier']}"]
+        reasons = [f"{solid} open gap{'' if solid == 1 else 's'}"] if solid else ["open gap may not apply"]
+        reasons.append(f"risk tier {row['risk_tier']}")
         reasons.append(f"last contact {last.astimezone(UTC).date()}" if last else "never contacted")
         if recent:
             reasons.insert(0, f"contacted in the last {config.CONTACT_COOLDOWN_DAYS} days, so moved back")

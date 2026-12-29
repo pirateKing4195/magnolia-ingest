@@ -1,16 +1,18 @@
 """End to end: HTTP, queue, worker and a real Postgres."""
 
 import json
+import os
 import random
 from concurrent.futures import ThreadPoolExecutor
 
+import psycopg
 import pytest
 
-from app import config, db, ingest, worker
-from tests.conftest import auth, member, page
+from app import config, db, ingest, merge, worker
+from tests.conftest import TEST_DB, auth, member, page
 
 TABLES = ("source_records", "golden_members", "member_links", "merge_audit", "review_items", "claims",
-          "rejected_records")
+          "rejected_records", "holds")
 
 
 def get(client, path, key="main-care", **params):
@@ -53,16 +55,18 @@ def test_same_key_with_another_file_is_refused(client, send):
     assert r.status_code == 409
 
 
-def test_any_file_order_gives_the_same_golden_records(client, send):
-    rng = random.Random(7)
+@pytest.mark.parametrize("seed", range(int(os.environ.get("ORDER_SEEDS", 5))))
+def test_any_file_order_gives_the_same_golden_records(client, send, seed):
+    rng = random.Random(seed)
     rows = []
     for _ in range(60):
         contact = f"2026-{rng.randint(1, 11):02}-{rng.randint(1, 28):02}T{rng.randint(0, 23):02}:00:00-06:00"
         rows.append(member(
             f"T-{rng.randint(1, 12)}", first_name=rng.choice(["Robert", "Bob", "Samuel"]),
-            birth_year=rng.choice([1960, 1961]), phone=rng.choice(["5005550100", "5005550101"]),
-            care_manager=rng.choice(["Able A.", "Baker B."]), risk_tier=rng.randint(1, 4),
-            outreach_consent=rng.choice(["granted", "granted", "granted", "unknown", "revoked"]),
+            birth_year=rng.choice([1960, 1961, 1962]), phone=rng.choice(["5005550100", "5005550101", None]),
+            care_manager=rng.choice(["Able A.", "Baker B."]),
+            outreach_consent=rng.choice(["granted"] * 12 + ["unknown"] * 4 + ["revoked"]),
+            risk_tier=rng.choice([1, 2, 3, 4, 4, 4, 99]),  # 99 makes the row a reject
             last_contact_at=rng.choice([None, contact]),
         ))
     pages = [page(*rows[i:i + 10], snapshot=f"2026-12-{10 + i // 10}") for i in range(0, 60, 10)]
@@ -72,12 +76,20 @@ def test_any_file_order_gives_the_same_golden_records(client, send):
             conn.execute("TRUNCATE mdm.ingest_jobs, " + ", ".join(f"mdm.{t}" for t in TABLES))
         rng.shuffle(pages)
         for p in pages:
-            assert send(p)["status"] == "succeeded"
+            assert send(p)["status"] in ("succeeded", "halted")
         with db.system_tx() as conn:
             review = conn.execute("SELECT kind, subject FROM mdm.review_items ORDER BY 1, 2").fetchall()
         results.append((golden_state(), review))
     assert all(r == results[0] for r in results)
-    assert sum(len(g["ids"]) for g in results[0][0]) == len({r["member_id"] for r in rows})
+    # Pages were applied one by one. Rebuilding everything at once must agree.
+    with db.system_tx() as conn:
+        versions = [merge.Version(r["id"], r["source"], r["source_member_id"], r["content_hash"], r["event_time"],
+                                  r["snapshot_date"], r["attributes"])
+                    for r in conn.execute("SELECT * FROM mdm.source_records")]
+        holds = [(r["source"], r["source_member_id"]) for r in conn.execute("SELECT * FROM mdm.holds")]
+    full, _ = merge.resolve(versions, holds=holds)
+    assert {(g.golden_id, g.contactable, *g.flags) for g in full} == {
+        (g["golden_id"], g["contactable"], *g["flags"]) for g in results[-1][0]}
 
 
 def test_an_old_page_does_not_undo_a_care_manager_change(client, send):
@@ -122,6 +134,36 @@ def test_unclear_pair_goes_to_review_and_stays_separate(client, send):
     assert [r["kind"] for r in status["review"]] == ["possible_duplicate"]
 
 
+def test_a_block_outlives_a_split(client, send):
+    blocked = "held:matched_a_blocked_person"
+    send(page(member("T-1", outreach_consent="revoked"), member("T-2", first_name="Bob")))
+    # A changed number separates them. T-2 may still be the person who opted out.
+    send(page(member("T-2", first_name="Bob", phone="5005550199", last_contact_at="2026-12-10T10:00:00Z")))
+    two = get(client, "/v1/members/T-2").json()
+    assert (two["member_ids"], two["contactable"], two["flags"]) == (["T-2"], False, [blocked])
+    # So does a corrected birth year, which also moves T-2 to another block.
+    send(page(member("T-2", first_name="Bob", birth_year=1985, last_contact_at="2026-12-11T10:00:00Z")))
+    send(page(member("T-3", first_name="Zed", birth_year=1985, phone="5005550177")))
+    assert get(client, "/v1/members/T-2").json()["flags"] == [blocked]
+    assert get(client, "/v1/priorities", care_manager="Able A.").json()["total"] == 1
+    review = get(client, "/v1/admin/status", "main-admin").json()["review"]
+    assert "held_from_outreach" in {r["kind"] for r in review}
+
+
+def test_a_late_revocation_reaches_someone_already_split_off(client, send):
+    send(page(member("T-1"), member("T-2", first_name="Bob")))
+    send(page(member("T-2", first_name="Bob", birth_year=1985), snapshot="2026-12-20"))
+    assert get(client, "/v1/members/T-2").json()["contactable"] is True
+    send(page(member("T-1", outreach_consent="revoked"), snapshot="2026-12-21"))
+    assert get(client, "/v1/members/T-2").json()["contactable"] is False
+
+
+def test_a_shared_nickname_split_keeps_the_block(client, send):
+    send(page(member("T-1", first_name="Edward"), member("T-2", first_name="Ted", outreach_consent="revoked")))
+    send(page(member("T-3", first_name="Theodore")))
+    assert get(client, "/v1/members", contactable=True).json()["members"] == []
+
+
 # --- Bad data --------------------------------------------------------------
 
 
@@ -136,6 +178,15 @@ def test_bad_rows_are_kept_aside_once_and_the_rest_continue(client, send):
     assert status["rejected"][0]["reasons"] == ["outreach_consent: unrecognised value"]
 
 
+@pytest.mark.parametrize("extra_rows", [9, 0])  # an accepted page, and a halted one
+def test_an_opt_out_in_a_rejected_row_still_blocks(client, send, extra_rows):
+    send(page(member("T-1"), member("T-2", first_name="Bob")))
+    rows = [member(f"X-{n}", last_name=f"Person{n}x") for n in range(extra_rows)]
+    send(page(member("T-2", phone="123", outreach_consent="Revoked"), *rows, snapshot="2026-12-15"))
+    one = get(client, "/v1/members/T-1").json()
+    assert (one["contactable"], one["flags"]) == (False, ["held:opt_out_in_rejected_row"])
+
+
 def test_mostly_bad_page_is_halted_and_applies_nothing(client, send):
     file = page(*[member(f"T-{n}") for n in range(3)], None)
     job = send(file)
@@ -147,7 +198,8 @@ def test_mostly_bad_page_is_halted_and_applies_nothing(client, send):
 
 @pytest.mark.parametrize("body", [
     b"", b"{", b"[]", b'{"data": []}', b'{"data": [1]}', b'{"snapshot_date": "2099-01-01", "data": [1]}',
-    b'{"snapshot_date": "2026-12-14", "data": [NaN]}', b'{"snapshot_date": "2026-12-14", "data": ["\\u0000"]}',
+    b'{"snapshot_date": "2026-12-14", "data": [NaN]}', b'{"snapshot_date": "2026-12-14", "data": [1e999]}',
+    b'{"snapshot_date": "2026-12-14", "data": ["\\u0000"]}',
     b'{"snapshot_date": "2026-12-14", "data": ["\\ud800"]}', b"[" * 100_000, b"\xff\xfe",
 ])
 def test_unusable_files_are_refused(client, body):
@@ -231,6 +283,17 @@ def test_claims_load_once_and_show_on_the_merged_member(client, send):
     found = get(client, "/v1/members/T-1").json()
     assert [c["code"] for c in found["recent_claims"]] == ["FLU"]
     assert found["open_gaps"] == ["COL-E"]
+
+
+def test_corrected_claim_wins_in_any_order(client, send):
+    send(page(member("T-1"), member("T-2", last_name="Else")))
+    first = {"code": "AWV", "service_date": "2026-11-01", "received_date": "2026-11-05", "note": "old"}
+    fixed = first | {"received_date": "2026-12-05", "note": "corrected"}
+    for member_id, order in (("T-1", (first, fixed)), ("T-2", (fixed, first))):
+        for c in order:
+            send({"data": [c | {"member_id": member_id}]}, "claims")
+        claims = get(client, f"/v1/members/{member_id}").json()["recent_claims"]
+        assert [c["note"] for c in claims] == ["corrected"]
 
 
 # --- Access ----------------------------------------------------------------
@@ -317,6 +380,21 @@ def test_priorities_leave_out_blocked_members(client, send):
     result = get(client, "/v1/priorities", care_manager="Able A.").json()
     assert [(m["rank"], m["member_ids"]) for m in result["members"]] == [(1, ["T-5"]), (2, ["T-1"])]
     assert result["members"][0]["flags"] == ["consent_unknown"]
+
+
+def test_odd_lookups_are_refused_cleanly(client):
+    for body in ({"member_id": "\ud800"}, {"member_id": "T-1", "source": "a\u0000"}, {"member_id": "a b"}):
+        r = client.post("/v1/members/lookup", content=json.dumps(body), headers=auth("main-care"))
+        assert r.status_code == 422
+    assert get(client, "/v1/members/%00").status_code == 404
+
+
+def test_a_dropped_connection_is_replaced(client):
+    assert client.get("/readyz").status_code == 200
+    with psycopg.connect(TEST_DB, autocommit=True) as outside:
+        outside.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                        " WHERE datname = current_database() AND pid <> pg_backend_pid()")
+    assert get(client, "/v1/members").status_code == 200
 
 
 # --- Operations --------------------------------------------------------------

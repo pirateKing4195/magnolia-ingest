@@ -4,6 +4,8 @@
    the first names are the same or a known nickname pair.
 2. For each field the newest event time wins, compared in UTC.
 3. Exception: any "revoked" consent or date of death, from any version, always wins.
+4. A block outlives a split: anyone whose records ever matched a blocked person's
+   stays blocked until someone reviews it.
 """
 
 import hashlib
@@ -83,6 +85,7 @@ class Golden:
     field_sources: dict[str, int]
     flags: list[str]
     contactable: bool
+    block_key: str
     conflicts: list[str] = field(default_factory=list)
 
     @property
@@ -118,7 +121,9 @@ def compare(a: dict, b: dict) -> str:
 
 
 def newest(versions: Iterable[Version]) -> Version:
-    return max(versions, key=lambda v: (*v.recency, v.content_hash))
+    versions = list(versions)
+    top = max(v.recency for v in versions)
+    return min((v for v in versions if v.recency == top), key=lambda v: v.content_hash)
 
 
 def cluster(current: dict[tuple, dict]) -> tuple[list[list[tuple]], list[tuple]]:
@@ -163,8 +168,11 @@ def _tie_break(name: str, versions: list[Version]) -> Version:
     return min(versions, key=lambda v: (v.source, v.member_id, v.content_hash))
 
 
-def build(members: list[tuple], versions: list[Version]) -> Golden:
-    """Folds every version of one person's records into a golden record."""
+def build(members: list[tuple], versions: list[Version], held: bool = False) -> Golden:
+    """Folds every version of one person's records into a golden record.
+
+    `held` means one of these IDs opted out or died according to a rejected row.
+    """
     fields, sources, conflicts = {}, {}, []
     for name in FIELDS:
         known = [v for v in versions if v.attributes[name] is not None]
@@ -190,8 +198,10 @@ def build(members: list[tuple], versions: list[Version]) -> Golden:
             sources["last_contact_outcome"] = chosen.id
     fields.setdefault("last_contact_outcome", None)
 
-    contactable = fields["outreach_consent"] != "revoked" and fields["deceased_date"] is None
+    contactable = not held and fields["outreach_consent"] != "revoked" and fields["deceased_date"] is None
     flags = [f"conflict:{name}" for name in conflicts]
+    if held:
+        flags.append("held:opt_out_in_rejected_row")
     if fields["outreach_consent"] == "unknown":
         flags.append("consent_unknown")
     if fields["last_contact_outcome"] == "wrong_number":
@@ -209,15 +219,42 @@ def build(members: list[tuple], versions: list[Version]) -> Golden:
         field_sources=sources,
         flags=sorted(flags),
         contactable=contactable,
+        block_key=block_key(newest(v for v in versions if v.member == min(members)).attributes),
         conflicts=conflicts,
     )
 
 
-def resolve(versions: list[Version]) -> tuple[list[Golden], list[tuple]]:
-    """All golden records, and unclear pairs, for a set of whole blocks."""
+def resolve(
+    versions: list[Version], blocks: set[str] | None = None, holds: Iterable[tuple] = ()
+) -> tuple[list[Golden], list[tuple]]:
+    """Golden records and unclear pairs for whole blocks (all of them by default).
+
+    `versions` may include members outside `blocks`: they aren't rebuilt, but
+    their opt-outs still count under rule 4.
+    """
+    holds = set(holds)
     by_member: dict[tuple, list[Version]] = {}
     for v in versions:
         by_member.setdefault(v.member, []).append(v)
     current = {m: newest(vs).attributes for m, vs in by_member.items()}
+    if blocks is not None:
+        current = {m: a for m, a in current.items() if block_key(a) in blocks}
     groups, review = cluster(current)
-    return [build(g, [v for m in g for v in by_member[m]]) for g in groups], review
+    golden = [build(g, [v for m in g for v in by_member[m]], not holds.isdisjoint(g)) for g in groups]
+
+    blocked: dict[str, list[Version]] = {}
+    for m, vs in by_member.items():
+        if m in holds or any(
+            v.attributes["outreach_consent"] == "revoked" or v.attributes["deceased_date"] for v in vs
+        ):
+            for v in vs:
+                blocked.setdefault(block_key(v.attributes), []).append(v)
+    for g in golden:
+        if g.contactable and any(
+            compare(mine.attributes, theirs.attributes) == "match"
+            for m in g.members for mine in by_member[m]
+            for theirs in blocked.get(block_key(mine.attributes), []) if theirs.member not in g.members
+        ):
+            g.contactable = False
+            g.flags = sorted([*g.flags, "held:matched_a_blocked_person"])
+    return golden, review

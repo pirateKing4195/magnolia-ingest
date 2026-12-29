@@ -322,7 +322,7 @@ tbody tr:last-child td { border-bottom: 0; }
     var d = body && body.detail;
     if (typeof d === 'string') return d;
     if (Array.isArray(d)) {
-      var msgs = d.map(function (x) { return x && x.msg; }).filter(Boolean);
+      var msgs = d.map(function (x) { return x && x.problem; }).filter(Boolean);
       if (msgs.length) return msgs.join('; ');
     }
     return 'Upload failed (HTTP ' + status + ').';

@@ -28,6 +28,7 @@ def pool() -> ConnectionPool:
             max_size=5,
             timeout=10,
             open=True,
+            check=ConnectionPool.check_connection,  # the pooler may have dropped an idle connection
             # prepare_threshold=None: a transaction pooler can't keep prepared statements.
             kwargs={"row_factory": dict_row, "prepare_threshold": None, "connect_timeout": 10},
         )

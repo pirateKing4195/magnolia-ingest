@@ -137,6 +137,18 @@ def member(row, now: datetime) -> tuple[dict | None, list[str]]:
     return (None if problems else attributes), problems
 
 
+def opt_out(row) -> str | None:
+    """The member ID, if an otherwise unusable row still says revoked or deceased."""
+    if not isinstance(row, dict):
+        return None
+    member_id, consent = row.get("member_id"), row.get("outreach_consent")
+    revoked = isinstance(consent, str) and consent.strip().lower() == "revoked"
+    deceased = row.get("deceased_date") not in (None, "", False)
+    if isinstance(member_id, str) and MEMBER_ID.fullmatch(member_id.strip()) and (revoked or deceased):
+        return member_id.strip()
+    return None
+
+
 def claim(row, now: datetime) -> tuple[dict | None, list[str]]:
     if not isinstance(row, dict):
         return None, ["row: not an object"]

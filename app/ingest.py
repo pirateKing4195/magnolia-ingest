@@ -27,7 +27,7 @@ def parse_file(kind: str, body: bytes) -> dict:
     try:
         payload = json.loads(body, parse_constant=no_constants)
         # Postgres can't store NUL characters or half of a surrogate pair.
-        if "\\u0000" in json.dumps(payload) or not json.dumps(payload, ensure_ascii=False).encode():
+        if "\\u0000" in json.dumps(payload, allow_nan=False) or not json.dumps(payload, ensure_ascii=False).encode():
             raise ValueError
     except (ValueError, RecursionError):
         raise BadFile("body is not usable JSON") from None
@@ -43,6 +43,7 @@ def parse_file(kind: str, body: bytes) -> dict:
             raise BadFile("snapshot_date is missing or not a date") from None
         if (snapshot - datetime.now(UTC).date()).days > 1:
             raise BadFile("snapshot_date is in the future")
+        payload["snapshot_date"] = snapshot.isoformat()
     return payload
 
 
@@ -92,23 +93,27 @@ def apply(job: dict) -> tuple[str, dict]:
         now = datetime.now(UTC)
         rows = job["payload"]["data"]
         check = validation.member if job["kind"] == "members" else validation.claim
-        good, bad = [], []
+        good, bad, opted_out = [], [], set()
         for number, row in enumerate(rows, start=1):
             attributes, problems = check(row, now)
             if problems:
                 bad.append({"row_number": number, "payload": row, "reasons": problems,
                             "payload_sha256": merge.content_hash(row)})
+                if job["kind"] == "members" and (member_id := validation.opt_out(row)):
+                    opted_out.add(member_id)
             else:
                 good.append(attributes)
         _store_rejects(conn, job, bad)
+        held = _store_holds(conn, job, opted_out)
 
         counts = {"rows": len(rows), "accepted": 0, "unchanged": 0, "rejected": len(bad), "golden_changed": 0}
         status = "succeeded"
         if len(bad) > config.HALT_REJECT_RATIO * len(rows):
-            status = "halted"  # the export itself is probably broken, so apply none of it
+            status = "halted"  # the export itself is probably broken, so apply nothing but the opt-outs
+            counts["golden_changed"] = _rebuild(conn, job, held)
         elif job["kind"] == "members":
             touched, counts["accepted"] = _store_versions(conn, job, good)
-            counts["golden_changed"] = _rebuild(conn, job, touched)
+            counts["golden_changed"] = _rebuild(conn, job, [*touched, *held])
         else:
             counts["accepted"] = _store_claims(conn, job, good)
         if status == "succeeded":
@@ -136,15 +141,30 @@ def _store_rejects(conn, job, bad: list[dict]) -> None:
     )
 
 
+def _store_holds(conn, job, member_ids: set[str]) -> list[str]:
+    return [r["source_member_id"] for r in conn.execute(
+        """INSERT INTO mdm.holds (tenant_id, source, source_member_id, first_job_id)
+           SELECT %s, %s, unnest(%s::text[]), %s ON CONFLICT DO NOTHING RETURNING source_member_id""",
+        (job["tenant_id"], job["source"], sorted(member_ids), job["id"]),
+    )]
+
+
 def _store_claims(conn, job, claims: list[dict]) -> int:
+    """The same service sent twice is one claim. The latest received copy wins, in any file order."""
+    unique = {}
+    for c in sorted(claims, key=lambda c: (c["received_date"], c["note"] or "")):
+        unique[c["member_id"], c["code"], c["service_date"]] = c
     return conn.execute(
-        """INSERT INTO mdm.claims
+        """INSERT INTO mdm.claims AS old
              (tenant_id, source, source_member_id, code, service_date, received_date, note, first_job_id)
            SELECT %s, %s, c.member_id, c.code, c.service_date, c.received_date, c.note, %s
            FROM jsonb_to_recordset(%s)
              AS c(member_id text, code text, service_date date, received_date date, note text)
-           ON CONFLICT DO NOTHING""",
-        (job["tenant_id"], job["source"], job["id"], _json(claims)),
+           ON CONFLICT (tenant_id, source, source_member_id, code, service_date)
+             DO UPDATE SET received_date = excluded.received_date, note = excluded.note
+             WHERE (excluded.received_date, coalesce(excluded.note, '') COLLATE "C")
+                 > (old.received_date, coalesce(old.note, '') COLLATE "C")""",
+        (job["tenant_id"], job["source"], job["id"], _json(list(unique.values()))),
     ).rowcount
 
 
@@ -176,32 +196,51 @@ def _store_versions(conn, job, members: list[dict]) -> tuple[list[str], int]:
     return sorted({r["source_member_id"] for r in changed}), sum(r["is_new"] for r in changed)
 
 
-def _rebuild(conn, job, touched: list[str]) -> int:
-    """Rebuilds every golden record that the touched members could affect."""
-    if not touched:
-        return 0
-    tenant = job["tenant_id"]
-    blocks = [r["block_key"] for r in conn.execute(
-        "SELECT DISTINCT block_key FROM mdm.source_records"
-        " WHERE tenant_id = %s AND source = %s AND source_member_id = ANY(%s)",
-        (tenant, job["source"], touched),
-    )]
+def _load(conn, tenant: str, blocks: set[str]) -> dict[tuple, list[merge.Version]]:
+    """Every version of every member who has ever had a version in one of these blocks."""
     found = conn.execute(
         """SELECT r.id, r.source, r.source_member_id, r.content_hash, r.event_time, r.snapshot_date, r.attributes
            FROM mdm.source_records r
            WHERE r.tenant_id = %s AND (r.source, r.source_member_id) IN (
              SELECT b.source, b.source_member_id FROM mdm.source_records b
              WHERE b.tenant_id = %s AND b.block_key = ANY(%s))""",
-        (tenant, tenant, blocks),
+        (tenant, tenant, sorted(blocks)),
     )
     by_member: dict[tuple, list[merge.Version]] = {}
     for r in found:
         version = merge.Version(r["id"], r["source"], r["source_member_id"], r["content_hash"],
                                 r["event_time"], r["snapshot_date"], r["attributes"])
         by_member.setdefault(version.member, []).append(version)
-    # A member whose newest version now sits in another block is that block's business.
-    by_member = {m: vs for m, vs in by_member.items() if merge.block_key(merge.newest(vs).attributes) in blocks}
-    golden, review = merge.resolve([v for vs in by_member.values() for v in vs])
+    return by_member
+
+
+def _current_block(versions: list[merge.Version]) -> str:
+    return merge.block_key(merge.newest(versions).attributes)
+
+
+def _rebuild(conn, job, touched: list[str]) -> int:
+    """Rebuilds every golden record that the touched members could affect."""
+    if not touched:
+        return 0
+    tenant = job["tenant_id"]
+    near = {r["block_key"] for r in conn.execute(
+        "SELECT DISTINCT block_key FROM mdm.source_records"
+        " WHERE tenant_id = %s AND source = %s AND source_member_id = ANY(%s)",
+        (tenant, job["source"], touched),
+    )}
+    # Members seen in those blocks may since have moved to another one, which then needs rebuilding too.
+    blocks = near | {_current_block(vs) for vs in _load(conn, tenant, near).values()}
+    # Rule 4 compares old versions as well, so load everyone who ever shared a block with these members.
+    ever = {merge.block_key(v.attributes) for vs in _load(conn, tenant, blocks).values() for v in vs}
+    by_member = _load(conn, tenant, blocks | ever)
+    holds = [(r["source"], r["source_member_id"]) for r in conn.execute(
+        """SELECT h.source, h.source_member_id FROM mdm.holds h
+           JOIN unnest(%s::text[], %s::text[]) AS m(source, id) ON h.source = m.source AND h.source_member_id = m.id
+           WHERE h.tenant_id = %s""",
+        ([m[0] for m in by_member], [m[1] for m in by_member], tenant),
+    )]
+    golden, review = merge.resolve([v for vs in by_member.values() for v in vs], blocks, holds)
+    by_member = {m: vs for m, vs in by_member.items() if _current_block(vs) in blocks}
 
     sources, ids = [m[0] for m in by_member], [m[1] for m in by_member]
     before = {r["golden_id"]: r["state_hash"] for r in conn.execute(
@@ -214,7 +253,7 @@ def _rebuild(conn, job, touched: list[str]) -> int:
     changed = [g for g in golden if before.get(g.golden_id) != g.state_hash]
     retired = sorted(set(before) - {g.golden_id for g in golden})
     _write_golden(conn, job, changed, retired)
-    _write_review(conn, tenant, blocks, golden, review)
+    _write_review(conn, tenant, sorted(blocks), golden, review)
     return len(changed) + len(retired)
 
 
@@ -273,14 +312,18 @@ def _write_golden(conn, job, changed: list[merge.Golden], retired: list) -> None
 
 
 def _write_review(conn, tenant: str, blocks: list[str], golden: list[merge.Golden], pairs: list[tuple]) -> None:
-    block_of = {m: merge.block_key(g.fields) for g in golden for m in g.members}
+    block_of = {m: g.block_key for g in golden for m in g.members}
     items = [
         {"kind": "possible_duplicate", "subject": f"{a[1]} ({a[0]}) / {b[1]} ({b[0]})", "block_key": block_of[a]}
         for a, b in pairs
     ] + [
-        {"kind": "conflicting_values", "block_key": merge.block_key(g.fields),
+        {"kind": "conflicting_values", "block_key": g.block_key,
          "subject": f"{' + '.join(m[1] for m in g.members)}: {', '.join(g.conflicts)}"}
         for g in golden if g.conflicts
+    ] + [
+        {"kind": "held_from_outreach", "block_key": g.block_key,
+         "subject": f"{' + '.join(m[1] for m in g.members)}: {flag.removeprefix('held:')}"}
+        for g in golden for flag in g.flags if flag.startswith("held:")
     ]
     conn.execute(
         "DELETE FROM mdm.review_items WHERE tenant_id = %s AND block_key = ANY(%s) AND NOT (subject = ANY(%s))",
@@ -290,6 +333,6 @@ def _write_review(conn, tenant: str, blocks: list[str], golden: list[merge.Golde
         """INSERT INTO mdm.review_items (tenant_id, kind, subject, block_key)
            SELECT %s, i.kind, i.subject, i.block_key
            FROM jsonb_to_recordset(%s) AS i(kind text, subject text, block_key text)
-           ON CONFLICT DO NOTHING""",
+           ON CONFLICT (tenant_id, kind, subject) DO UPDATE SET block_key = excluded.block_key""",
         (tenant, _json(items)),
     )
