@@ -37,7 +37,7 @@ def test_v2_becomes_the_shape_the_api_already_serves():
 
 @pytest.mark.parametrize("change", [
     {"source_updated_at": None}, {"source_updated_at": "2026-12-15T09:00:00"}, {"consent": None},
-    {"consent": "GRANTED"}, {"last_contact": {"at": "soon"}}, {"last_contact": {"outcome": ["x"]}},
+    {"consent": ["GRANTED"]}, {"last_contact": {"at": "soon"}}, {"last_contact": {"outcome": ["x"]}},
     {"member_ref": None}, {"gaps": "GSD"},
 ])
 def test_bad_v2_rows_are_rejected(change):
@@ -83,6 +83,30 @@ def test_v2_opt_out_in_a_rejected_row_blocks(client, send):
     send(page(member("T-1")))
     assert send(v2_file(v2("T-1", consent="REVOKED", phone_e164="+44")))["status"] == "halted"
     assert get(client, "/v1/members/T-1").json()["contactable"] is False
+
+
+@pytest.mark.parametrize("change", [
+    {"consent": "REVOKED"}, {"consent": ["REVOKED"]}, {"consent": {"outreach": ["REVOKED"]}},
+    {"consent": {"outreach": 5}}, {"consent": {"OUTREACH": "REVOKED"}},
+    {"consent": None, "outreach_consent": "revoked"}, {"deceased_date": "2026-12-01"},
+])
+def test_an_opt_out_in_an_unexpected_place_still_blocks(client, send, change):
+    send(page(member("T-1")))
+    send(v2_file(v2("T-1") | change))
+    assert get(client, "/v1/members/T-1").json()["contactable"] is False
+
+
+def test_opt_outs_in_a_halted_file_still_block(client, send):
+    send(page(member("T-1")))
+    assert send(v2_file(v2("T-1", consent="REVOKED"), v2("T-2", risk_level=99)))["status"] == "halted"
+    one = get(client, "/v1/members/T-1").json()
+    assert (one["contactable"], one["flags"]) == (False, ["held:opt_out_in_halted_file"])
+
+
+def test_undated_v1_rows_are_refused_not_retried(client):
+    for rows in ([v2("T-1"), member("T-2")], [member("T-2")]):
+        r = client.post("/v1/ingest/members", json=v2_file(*rows), headers=auth("main-admin"))
+        assert r.status_code == 422
 
 
 def test_a_different_person_under_the_same_id_is_flagged(client, send):
@@ -164,6 +188,25 @@ def test_rollback_restores_v1_but_keeps_v2_opt_outs(client, send, monkeypatch):
         for m in result["members"]:
             m["updated_at"] = None
     assert again == after
+
+
+@pytest.mark.parametrize("last", [{"deceased_on": "2026-12-01"}, {"consent": "REVOKED"}, {"consent": "PAUSED"}])
+def test_rollback_keeps_blocks_learned_from_another_v2_id(client, send, monkeypatch, last):
+    send(page(member("T-5")))
+    send(v2_file(v2("T-1")))  # the same person under an ID that only v2 has
+    send(v2_file(v2("T-1") | last))
+    assert get(client, "/v1/members/T-5").json()["contactable"] is False
+    monkeypatch.setenv("ACCEPT_V2", "false")
+    ingest.reprocess_if_rules_changed()
+    assert get(client, "/v1/members/T-5").json()["contactable"] is False
+
+
+def test_rollback_keeps_a_block_matched_through_a_v2_phone(client, send, monkeypatch):
+    send(page(member("T-1", phone="5005550111"), member("T-2")))
+    send(v2_file(v2("T-1", consent="REVOKED")))
+    monkeypatch.setenv("ACCEPT_V2", "false")
+    ingest.reprocess_if_rules_changed()
+    assert get(client, "/v1/members", contactable=True).json()["members"] == []
 
 
 def test_switch_refuses_v2_and_keeps_v1_working(client, send, monkeypatch):

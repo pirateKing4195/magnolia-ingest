@@ -40,7 +40,10 @@ def parse_file(kind: str, body: bytes) -> dict:
     v2 = str(payload.get("schema_version", "1")).split(".")[0] == "2" or any(map(validation.is_v2, rows))
     if kind == "members" and v2 and not config.accept_v2():
         raise BadFile("export v2 is switched off (ACCEPT_V2)")
-    if kind == "members" and (not v2 or payload.get("snapshot_date") is not None):
+    # Only v2 rows carry their own date, so a file with any v1 row still needs one.
+    objects = [r for r in rows if isinstance(r, dict)]
+    dated = bool(objects) and all(map(validation.is_v2, objects))
+    if kind == "members" and (not dated or payload.get("snapshot_date") is not None):
         try:
             snapshot = date.fromisoformat(payload["snapshot_date"])
         except (KeyError, TypeError, ValueError):
@@ -113,11 +116,16 @@ def apply(job: dict) -> tuple[str, dict]:
             else:
                 good.append(attributes)
         _store_rejects(conn, job, bad)
+        halted = len(bad) > config.HALT_REJECT_RATIO * len(rows)
+        if halted and job["kind"] == "members":  # the good rows won't be stored, but their opt-outs must count
+            for a in good:
+                if a["outreach_consent"] == "revoked" or a["deceased_date"]:
+                    to_hold[a["member_id"]] = "opt_out_in_halted_file"
         held = _store_holds(conn, job, to_hold)
 
         counts = {"rows": len(rows), "accepted": 0, "unchanged": 0, "rejected": len(bad), "golden_changed": 0}
         status = "succeeded"
-        if len(bad) > config.HALT_REJECT_RATIO * len(rows):
+        if halted:
             status = "halted"  # the export itself is probably broken, so apply nothing but the opt-outs
             counts["golden_changed"] = _rebuild(conn, job, held)
         elif job["kind"] == "members":
@@ -261,12 +269,13 @@ def _rebuild(conn, job, touched: list[str]) -> int:
         """SELECT h.source, h.source_member_id, h.reason FROM mdm.holds h
            JOIN unnest(%s::text[], %s::text[]) AS m(source, id) ON h.source = m.source AND h.source_member_id = m.id
            WHERE h.tenant_id = %s""",
-        ([m[0] for m in by_member], [m[1] for m in by_member], tenant),
+        ([m[0] for m in loaded], [m[1] for m in loaded], tenant),
     )}
     if not config.accept_v2():  # rolled back, but an opt-out learned from v2 is still an opt-out
         holds |= {m: "opt_out_in_v2" for m, vs in loaded.items()
                   if m in by_member and m not in holds and any(v.is_v2 and v.blocks_contact for v in vs)}
-    golden, review = merge.resolve([v for vs in by_member.values() for v in vs], blocks, holds)
+    golden, review = merge.resolve(
+        [v for vs in by_member.values() for v in vs], blocks, holds, [v for vs in loaded.values() for v in vs])
     by_member = {m: vs for m, vs in by_member.items() if _current_block(vs) in blocks}
 
     # After a rollback, members known only from v2 have nothing left to build from.

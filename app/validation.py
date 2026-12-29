@@ -36,7 +36,9 @@ def is_v2(row) -> bool:
 def from_v2(row: dict) -> dict:
     """Renames and flattens a v2 row. Values are checked later, like any other row."""
     contact = row.get("last_contact") if isinstance(row.get("last_contact"), dict) else {}
-    consent = row.get("consent") if isinstance(row.get("consent"), dict) else {}
+    # The vendor's files don't always match its docs, so look for an opt-out in either place.
+    consent = row.get("consent") if row.get("consent") is not None else row.get("outreach_consent")
+    nested = consent if isinstance(consent, dict) else {}
     outcome = contact.get("outcome")
     return {
         "member_id": row.get("member_ref"),
@@ -51,10 +53,10 @@ def from_v2(row: dict) -> dict:
         "open_gaps": row.get("gaps"),
         "last_contact_at": contact.get("at"),
         "last_contact_outcome": V2_OUTCOMES.get(outcome, outcome) if isinstance(outcome, str) else outcome,
-        "outreach_consent": consent.get("outreach"),
-        "deceased_date": row.get("deceased_on"),
+        "outreach_consent": nested.get("outreach", nested or None) if isinstance(consent, dict) else consent,
+        "deceased_date": row.get("deceased_on") or row.get("deceased_date"),
         "source_updated_at": row.get("source_updated_at"),
-        "consent_updated_at": consent.get("updated_at"),
+        "consent_updated_at": nested.get("updated_at"),
     }
 
 
@@ -185,10 +187,11 @@ def hold_reason(row) -> tuple[str, str] | None:
     member_id, consent = row.get("member_id"), row.get("outreach_consent")
     if not isinstance(member_id, str) or not MEMBER_ID.fullmatch(member_id.strip()):
         return None
-    consent = consent.strip().lower() if isinstance(consent, str) else ""
+    if isinstance(consent, str):
+        consent = consent.strip().lower()
     if consent == "revoked" or row.get("deceased_date") not in (None, "", False):
         return member_id.strip(), "opt_out_in_rejected_row"
-    if consent and consent not in CONSENT:
+    if consent not in (None, "") and (not isinstance(consent, str) or consent not in CONSENT):
         return member_id.strip(), "unrecognised_consent"
     return None
 

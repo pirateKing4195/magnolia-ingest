@@ -281,12 +281,14 @@ def build(members: list[tuple], versions: list[Version], held: Iterable[str] = (
 
 
 def resolve(
-    versions: list[Version], blocks: set[str] | None = None, holds: dict[tuple, str] | None = None
+    versions: list[Version], blocks: set[str] | None = None, holds: dict[tuple, str] | None = None,
+    history: list[Version] | None = None,
 ) -> tuple[list[Golden], list[tuple]]:
     """Golden records and unclear pairs for whole blocks (all of them by default).
 
     `versions` may include members outside `blocks`: they aren't rebuilt, but
-    their opt-outs still count under rule 4.
+    their opt-outs still count under rule 4. So do versions given only in
+    `history`, which are otherwise ignored.
     """
     holds = holds or {}
     by_member: dict[tuple, list[Version]] = {}
@@ -298,15 +300,18 @@ def resolve(
     groups, review = cluster(current)
     golden = [build(g, [v for m in g for v in by_member[m]], [holds[m] for m in g if m in holds]) for g in groups]
 
+    past: dict[tuple, list[Version]] = {}
+    for v in versions if history is None else history:
+        past.setdefault(v.member, []).append(v)
     blocked: dict[str, list[Version]] = {}
-    for m, vs in by_member.items():
+    for m, vs in past.items():
         if m in holds or any(v.blocks_contact for v in vs):
             for v in vs:
                 blocked.setdefault(block_key(v.attributes), []).append(v)
     for g in golden:
         if g.contactable and any(
             compare(mine.attributes, theirs.attributes) == "match"
-            for m in g.members for mine in by_member[m]
+            for m in g.members for mine in past[m]
             for theirs in blocked.get(block_key(mine.attributes), []) if theirs.member not in g.members
         ):
             g.contactable = False
