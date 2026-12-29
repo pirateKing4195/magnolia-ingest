@@ -1,0 +1,23 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: local-only
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 20
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    ports: ["8000:8000"]
+    environment:
+      DATABASE_URL: postgresql://postgres:local-only@db:5432/postgres
+      AS_OF_DATE: "2026-12-20"
+      API_KEY__MAGNOLIA_BAY__ADMIN: local-admin
+      API_KEY__MAGNOLIA_BAY__CARE_MANAGER: local-care-manager
+      API_KEY__MAGNOLIA_BAY__AGENT: local-agent
+      API_KEY__OTHER_ACO__CARE_MANAGER: local-other
