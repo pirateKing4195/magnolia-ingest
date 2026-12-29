@@ -7,34 +7,37 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import db, logs
+from . import api, db, logs, worker
 
 
-def _migrate_until_done(stop: threading.Event) -> None:
-    """Migrate in the background so a slow database can't stop /healthz answering."""
+def _background(stop: threading.Event) -> None:
+    """Migrate, then work the queue. Off the main thread, so /healthz answers even if the database is down."""
     while not stop.is_set():
         try:
             db.migrate()
             logs.event("migrations_done")
-            return
+            break
         except Exception as exc:
             logs.failure("migrations_failed", exc)
             stop.wait(5)
+    worker.run_forever(stop)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logs.setup()
     stop = threading.Event()
-    thread = threading.Thread(target=_migrate_until_done, args=(stop,), daemon=True)
+    thread = threading.Thread(target=_background, args=(stop,), daemon=True)
     thread.start()
     yield
     stop.set()
+    worker.wake.set()
     thread.join(timeout=10)
     db.close()
 
 
 app = FastAPI(title="Magnolia Bay ingest and merge", version="1.0", lifespan=lifespan)
+app.include_router(api.router)
 
 
 @app.middleware("http")

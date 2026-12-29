@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>Ingest status</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f8; --panel: #fff; --text: #1d2329; --muted: #59636e; --line: #d5dae0;
+  --accent: #1f5f8b; --on-accent: #fff; --good: #1c6b3a; --bad: #a42a22; --warn: #80540a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15181b; --panel: #1d2125; --text: #e6e9ec; --muted: #a3adb7; --line: #383f46;
+    --accent: #8ec3e8; --on-accent: #10202c; --good: #7fcf9b; --bad: #f39a92; --warn: #e5b968;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+header, main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; padding-bottom: 0; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+p { margin: 0 0 8px; }
+section { margin-bottom: 24px; }
+.small { font-size: 13px; color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.row > * { min-width: 0; max-width: 100%; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px; }
+label { display: block; font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+input, select, button { font: inherit; color: inherit; }
+input, select { background: var(--bg); border: 1px solid var(--muted); border-radius: 4px; padding: 6px 8px; max-width: 100%; min-height: 36px; }
+#key { width: 300px; }
+button { background: transparent; border: 1px solid var(--muted); border-radius: 4px; padding: 6px 12px; min-height: 36px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#message { color: var(--bad); }
+#message:empty { display: none; }
+#tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin: 0; }
+#tiles div { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
+#tiles dt { font-size: 13px; color: var(--muted); }
+#tiles dd { margin: 0; font-size: 22px; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); white-space: nowrap; }
+tbody tr:last-child td { border-bottom: 0; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+.wrap { overflow-wrap: anywhere; min-width: 120px; }
+.good { color: var(--good); font-weight: 600; }
+.bad { color: var(--bad); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
+.empty { padding: 14px; margin: 0; color: var(--muted); }
+#results { margin: 10px 0 0; padding-left: 18px; }
+#results:empty { display: none; }
+#results li { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Ingest status</h1>
+    <div class="small" id="context"></div>
+  </div>
+  <div class="row" id="actions" hidden>
+    <span class="small" id="updated"></span>
+    <button type="button" id="refresh">Refresh</button>
+    <button type="button" id="signout">Sign out</button>
+  </div>
+</header>
+<main>
+  <p id="message" role="alert"></p>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+
+  <form id="signin" class="panel" autocomplete="off">
+    <div class="row">
+      <div>
+        <label for="key">Admin API key</label>
+        <input id="key" type="password" autocomplete="off" spellcheck="false" required>
+      </div>
+      <button class="primary" type="submit">Sign in</button>
+    </div>
+    <p class="small" style="margin: 8px 0 0">The key stays in this browser tab until you sign out or close it.</p>
+  </form>
+
+  <div id="dashboard" hidden>
+    <section aria-labelledby="h-totals">
+      <h2 id="h-totals">Totals</h2>
+      <dl id="tiles"></dl>
+    </section>
+
+    <section aria-labelledby="h-upload">
+      <h2 id="h-upload">Upload files</h2>
+      <form id="upload" class="panel">
+        <div class="row">
+          <div>
+            <label for="files">JSON files</label>
+            <input id="files" type="file" accept=".json,application/json" multiple required>
+          </div>
+          <div>
+            <label for="kind">Type</label>
+            <select id="kind">
+              <option value="auto">Detect from file</option>
+              <option value="members">Members</option>
+              <option value="claims">Claims</option>
+            </select>
+          </div>
+          <button class="primary" type="submit" id="send">Upload</button>
+        </div>
+        <ul id="results" aria-live="polite"></ul>
+      </form>
+    </section>
+
+    <section aria-labelledby="h-jobs">
+      <h2 id="h-jobs">Ingest runs</h2>
+      <p class="small"><strong>Halted</strong>: over 20% of rows failed, so nothing from the file was applied. <strong>Dead</strong>: the run gave up after repeated retries.</p>
+      <div id="jobs"></div>
+    </section>
+
+    <section aria-labelledby="h-rejected">
+      <h2 id="h-rejected">Rejected records</h2>
+      <div id="rejected"></div>
+    </section>
+
+    <section aria-labelledby="h-review">
+      <h2 id="h-review">Items to review</h2>
+      <div id="review"></div>
+    </section>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var KEY = 'ingest_admin_key';
+  var $ = function (id) { return document.getElementById(id); };
+  var session = 0;       // bumped on sign in/out so late responses are ignored
+  var loading = false;
+  var uploading = false;
+  var lastJson = '';
+
+  var TOTALS = [
+    ['golden_records', 'Golden records'], ['source_ids', 'Source IDs'],
+    ['merged_people', 'Merged people'], ['contactable', 'Contactable'],
+    ['blocked', 'Blocked from contact'], ['claims', 'Claims'],
+    ['rejected', 'Rejected rows'], ['review_items', 'Items to review']
+  ];
+  var STATUS = {
+    queued: ['Queued', ''], running: ['Running', 'warn'], succeeded: ['Succeeded', 'good'],
+    halted: ['Halted', 'bad'], dead: ['Dead', 'bad']
+  };
+
+  function getKey() { return sessionStorage.getItem(KEY); }
+  function el(tag, text, cls) {
+    var n = document.createElement(tag);
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    if (cls) n.className = cls;
+    return n;
+  }
+  function num(v) { return typeof v === 'number' ? v.toLocaleString() : (v == null ? '–' : String(v)); }
+  function when(v) {
+    if (!v) return '–';
+    var d = new Date(v);
+    return isNaN(d) ? String(v) : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+  }
+  function words(v) {
+    var s = String(v == null ? '–' : v).replace(/_/g, ' ');
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+
+  function table(host, label, cols, rows, empty) {
+    var old = host.querySelector('.scroll');
+    var left = old ? old.scrollLeft : 0;
+    var focused = old && old === document.activeElement;
+    var box = el('div', null, 'scroll');
+    if (!rows || !rows.length) {
+      box.appendChild(el('p', empty, 'empty'));
+      host.replaceChildren(box);
+      return;
+    }
+    box.tabIndex = 0;
+    box.setAttribute('role', 'region');
+    box.setAttribute('aria-label', label);
+    var t = el('table'), head = el('tr'), thead = el('thead'), body = el('tbody');
+    cols.forEach(function (c) {
+      var th = el('th', c[0], c[2]);
+      th.scope = 'col';
+      head.appendChild(th);
+    });
+    rows.forEach(function (r) {
+      var tr = el('tr');
+      cols.forEach(function (c) {
+        var v = c[1](r), td = el('td', null, c[2]);
+        if (v instanceof Node) td.appendChild(v); else td.textContent = v == null ? '–' : String(v);
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+    thead.appendChild(head);
+    t.append(thead, body);
+    box.appendChild(t);
+    host.replaceChildren(box);
+    box.scrollLeft = left;
+    if (focused) box.focus({ preventScroll: true });
+  }
+
+  function count(name) { return function (j) { return num((j.counts || {})[name]); }; }
+
+  function render(d) {
+    var totals = d.totals || {};
+    $('context').textContent = 'Tenant ' + (d.tenant || '–') + (d.as_of ? ' · data as of ' + d.as_of : '');
+    $('tiles').replaceChildren.apply($('tiles'), TOTALS.map(function (t) {
+      var box = el('div');
+      box.append(el('dt', t[1]), el('dd', num(totals[t[0]])));
+      return box;
+    }));
+    table($('jobs'), 'Ingest runs', [
+      ['Status', function (j) {
+        var s = STATUS[j.status] || [words(j.status), ''];
+        return el('span', s[0], s[1]);
+      }],
+      ['Type', function (j) { return words(j.kind); }],
+      ['Source', function (j) { return j.source; }, 'wrap'],
+      ['Rows', count('rows'), 'num'],
+      ['Accepted', count('accepted'), 'num'],
+      ['Unchanged', count('unchanged'), 'num'],
+      ['Rejected', count('rejected'), 'num'],
+      ['Golden changed', count('golden_changed'), 'num'],
+      ['Attempts', function (j) { return num(j.attempts); }, 'num'],
+      ['Error', function (j) { return j.error_type; }],
+      ['Created', function (j) { return when(j.created_at); }, 'nowrap'],
+      ['Finished', function (j) { return when(j.finished_at); }, 'nowrap'],
+      ['Run ID', function (j) { return j.job_id; }, 'nowrap']
+    ], d.jobs, 'No files ingested yet. Upload one above to start.');
+    table($('rejected'), 'Rejected records', [
+      ['Type', function (r) { return words(r.kind); }],
+      ['Row', function (r) { return num(r.row_number); }, 'num'],
+      ['Reasons', function (r) { return (r.reasons || []).join(', ') || '–'; }, 'wrap'],
+      ['Rejected at', function (r) { return when(r.created_at); }, 'nowrap'],
+      ['Run ID', function (r) { return r.job_id; }, 'nowrap'],
+      ['Record ID', function (r) { return r.id; }, 'nowrap']
+    ], d.rejected, 'No rejected records.');
+    table($('review'), 'Items to review', [
+      ['Type', function (r) { return words(r.kind); }],
+      ['Subject', function (r) { return r.subject; }, 'wrap'],
+      ['Raised', function (r) { return when(r.created_at); }, 'nowrap']
+    ], d.review, 'Nothing to review.');
+    $('dashboard').hidden = false;
+  }
+
+  function showSignedIn(on) {
+    $('signin').hidden = on;
+    $('actions').hidden = !on;
+    if (!on) {
+      $('dashboard').hidden = true;
+      ['context', 'updated'].forEach(function (id) { $(id).textContent = ''; });
+      ['tiles', 'jobs', 'rejected', 'review', 'results'].forEach(function (id) { $(id).replaceChildren(); });
+      $('upload').reset();
+      lastJson = '';
+    }
+  }
+
+  function signOut(message) {
+    session++;
+    loading = false;
+    sessionStorage.removeItem(KEY);
+    showSignedIn(false);
+    $('message').textContent = message || '';
+    $('key').value = '';
+    $('key').focus();
+  }
+
+  function denied(status) {
+    signOut(status === 401 ? 'That key was not accepted. Check it and sign in again.'
+                           : 'That key does not have admin access. Sign in with an admin key.');
+  }
+
+  function api(path, options) {
+    options = options || {};
+    options.headers = Object.assign({ Authorization: 'Bearer ' + getKey() }, options.headers);
+    options.cache = 'no-store';
+    return fetch(path, options);
+  }
+
+  async function refresh() {
+    if (loading || !getKey()) return;
+    var mine = session;
+    loading = true;
+    try {
+      var res = await api('/v1/admin/status');
+      if (mine !== session) return;
+      if (res.status === 401 || res.status === 403) { denied(res.status); return; }
+      if (!res.ok) throw new Error('status ' + res.status);
+      var text = await res.text();
+      if (mine !== session) return;
+      // Leave the page alone when nothing changed, so selections survive.
+      if (text !== lastJson) { render(JSON.parse(text)); lastJson = text; }
+      $('message').textContent = '';
+      $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    } catch (e) {
+      if (mine === session) $('message').textContent = 'Could not load the status. Trying again every 5 seconds.';
+    } finally {
+      if (mine === session) loading = false;
+    }
+  }
+
+  function detect(doc) {
+    var rows = Array.isArray(doc) ? doc : doc && doc.data;
+    if (!Array.isArray(rows)) return null;
+    var first = rows.find(function (r) { return r && typeof r === 'object'; });
+    if (!first) return null;
+    return 'code' in first && 'service_date' in first ? 'claims' : 'members';
+  }
+
+  function errorText(body, status) {
+    var d = body && body.detail;
+    if (typeof d === 'string') return d;
+    if (Array.isArray(d)) {
+      var msgs = d.map(function (x) { return x && x.msg; }).filter(Boolean);
+      if (msgs.length) return msgs.join('; ');
+    }
+    return 'Upload failed (HTTP ' + status + ').';
+  }
+
+  // Returns null when the session ended, otherwise [message, class].
+  async function sendFile(file, choice, mine) {
+    var text, doc;
+    try { text = await file.text(); } catch (e) { return ['Could not read this file.', 'bad']; }
+    try { doc = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) { return ['Not valid JSON, so it was not sent.', 'bad']; }
+    var kind = choice === 'auto' ? detect(doc) : choice;
+    if (!kind) return ['Could not tell the type. Choose Members or Claims and upload again.', 'bad'];
+    if (mine !== session) return null;
+    var res, body = null;
+    try {
+      res = await api('/v1/ingest/' + kind, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text
+      });
+    } catch (e) { return ['Could not reach the server. Upload it again.', 'bad']; }
+    if (mine !== session) return null;
+    if (res.status === 401 || res.status === 403) { denied(res.status); return null; }
+    try { body = await res.json(); } catch (e) { /* non-JSON error page */ }
+    if (mine !== session) return null;
+    if (!res.ok) return [errorText(body, res.status), 'bad'];
+    if (body && body.duplicate) return ['Already ingested, nothing to do', ''];
+    return ['Queued as ' + kind, 'good'];
+  }
+
+  async function upload(ev) {
+    ev.preventDefault();
+    var files = Array.from($('files').files);
+    if (uploading || !files.length) return;
+    var mine = session, choice = $('kind').value;
+    uploading = true;
+    $('send').disabled = true;
+    $('results').replaceChildren();
+    try {
+      for (var i = 0; i < files.length; i++) {
+        var li = el('li', files[i].name + ': '), out = el('span', 'Uploading…');
+        li.appendChild(out);
+        $('results').appendChild(li);
+        var r = await sendFile(files[i], choice, mine);
+        if (!r) return;
+        out.textContent = r[0];
+        out.className = r[1];
+      }
+      $('files').value = '';
+      refresh();
+    } finally {
+      uploading = false;
+      $('send').disabled = false;
+    }
+  }
+
+  function start() {
+    session++;
+    loading = false;
+    $('message').textContent = '';
+    showSignedIn(true);
+    refresh();
+  }
+
+  $('signin').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var k = $('key').value.trim();
+    if (!k) return;
+    if (!/^[\x21-\x7e]+$/.test(k)) { $('message').textContent = 'That key has characters a key cannot contain. Paste it again.'; return; }
+    sessionStorage.setItem(KEY, k);
+    $('key').value = '';
+    start();
+  });
+  $('signout').addEventListener('click', function () { signOut(); });
+  $('refresh').addEventListener('click', refresh);
+  $('upload').addEventListener('submit', upload);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+  setInterval(function () { if (!document.hidden) refresh(); }, 5000);
+
+  if (getKey()) start();
+})();
+</script>
+</body>
+</html>
