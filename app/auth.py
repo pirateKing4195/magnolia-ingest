@@ -9,8 +9,11 @@ import hmac
 import os
 from dataclasses import dataclass
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPBearer
 
+# Only adds the Authorize button to /docs. The check itself is in allow().
+docs_button = HTTPBearer(auto_error=False, description="An API key")
 ROLES = {"admin", "care_manager", "agent"}
 
 
@@ -38,7 +41,7 @@ def _keys() -> list[tuple[bytes, Caller]]:
 def allow(*roles: str):
     """Dependency: a valid key whose role is one of `roles`."""
 
-    def check(request: Request) -> Caller:
+    def check(request: Request, _=Depends(docs_button)) -> Caller:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         given = _digest(token.strip())
         caller = None
